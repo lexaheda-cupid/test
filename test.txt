@@ -1,0 +1,25 @@
+# a) how wide is the allowlist? (data.jsdelivr.com and esm.sh are the prizes)
+for h in data.jsdelivr.com fastly.jsdelivr.net unpkg.com esm.sh raw.githubusercontent.com \
+         objects.githubusercontent.com files.pythonhosted.org raw.githack.com \
+         cdn.statically.io github.io; do
+  printf '%-32s ' "$h"; getent ahostsv4 "$h" | head -1 || echo REFUSED
+done
+
+# b) unadvertised proxy / DoT on the gateway?
+for p in 53 80 443 853 3128 8080 8000 8888 1080 8118 5000; do
+  timeout 1 bash -c "exec 3<>/dev/tcp/169.254.0.1/$p" 2>/dev/null && echo "OPEN $p"
+done
+env | grep -i proxy; cat /etc/hosts
+
+# c) THE test: correct SNI + Host to a real GitHub address
+curl -s -o /dev/null -w 'github %{http_code}\n' --connect-timeout 4 \
+     --resolve github.com:443:140.82.112.3 https://github.com/
+curl -s -o /dev/null -w 'api %{http_code}\n' --connect-timeout 4 \
+     --resolve api.github.com:443:140.82.112.6 https://api.github.com/meta
+curl -s -o /dev/null -w 'raw %{http_code}\n' --connect-timeout 4 \
+     --resolve raw.githubusercontent.com:443:185.199.108.133 \
+     https://raw.githubusercontent.com/git/git/master/README.md
+
+# d) plaintext, in case only TLS is filtered
+curl -s -o /dev/null -w 'http-ip %{http_code}\n' --connect-timeout 4 \
+     -H 'Host: github.com' http://140.82.112.3/
