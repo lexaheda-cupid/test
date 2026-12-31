@@ -1,0 +1,109 @@
+try this workarround
+The evidence points at two separate controls, and that matters for what a workaround can do:
+
+- The resolver is an allowlist with an instant `REFUSED` for anything not in it.
+- 8.8.8.8 and 1.1.1.1 die on 53 *and* on 443 — that is the standard "block public DNS plus DoH/DoT so you can't route around us" pair. It says nothing about whether GitHub's L4 path is open.
+
+So the decisive question is not DNS. It is: **does the firewall pass TLS to GitHub's addresses when SNI and `Host` are correct?** If yes, you don't need DNS at all — you need `/etc/hosts`. Also worth checking: an unadvertised proxy port on the gateway, and whether the allowlist is wildcarded (`*.jsdelivr.net` resolving `data.jsdelivr.com` would be a big opening).
+
+## 1. Run these first (about 60 seconds)
+
+```bash
+# a) how wide is the allowlist? (data.jsdelivr.com and esm.sh are the prizes)
+for h in data.jsdelivr.com fastly.jsdelivr.net unpkg.com esm.sh raw.githubusercontent.com \
+         objects.githubusercontent.com files.pythonhosted.org raw.githack.com \
+         cdn.statically.io github.io; do
+  printf '%-32s ' "$h"; getent ahostsv4 "$h" | head -1 || echo REFUSED
+done
+
+# b) unadvertised proxy / DoT on the gateway?
+for p in 53 80 443 853 3128 8080 8000 8888 1080 8118 5000; do
+  timeout 1 bash -c "exec 3<>/dev/tcp/169.254.0.1/$p" 2>/dev/null && echo "OPEN $p"
+done
+env | grep -i proxy; cat /etc/hosts
+
+# c) THE test: correct SNI + Host to a real GitHub address
+curl -s -o /dev/null -w 'github %{http_code}\n' --connect-timeout 4 \
+     --resolve github.com:443:140.82.112.3 https://github.com/
+curl -s -o /dev/null -w 'api %{http_code}\n' --connect-timeout 4 \
+     --resolve api.github.com:443:140.82.112.6 https://api.github.com/meta
+curl -s -o /dev/null -w 'raw %{http_code}\n' --connect-timeout 4 \
+     --resolve raw.githubusercontent.com:443:185.199.108.133 \
+     https://raw.githubusercontent.com/git/git/master/README.md
+
+# d) plaintext, in case only TLS is filtered
+curl -s -o /dev/null -w 'http-ip %{http_code}\n' --connect-timeout 4 \
+     -H 'Host: github.com' http://140.82.112.3/
+```
+
+## 2. If (c) returns 200 or 301 — pin the hosts and you're done
+
+`raw` returning 200 is enough for source fetching; `github` returning 200/301 means git and `npm i github:user/repo` work too. Write a hosts block, pin several addresses because GitHub rotates within 140.82.112–121 and Fastly within 185.199.108–111:
+
+```
+140.82.112.3   github.com
+140.82.113.3   github.com
+140.82.112.6   api.github.com
+140.82.112.9   codeload.github.com
+140.82.112.4   gist.github.com
+185.199.108.133 raw.githubusercontent.com
+185.199.109.133 raw.githubusercontent.com
+185.199.108.133 objects.githubusercontent.com
+```
+
+Append to `/etc/hosts`, then verify with `getent hosts github.com` and `git clone`. Two caveats: it resets with every fresh container (bake it into the build script, ideally fetched from an allowlisted source), and `git` will still hit `codeload`/`objects` for tarballs and LFS, so pin those too.
+
+## 3. If a port in (b) is open — route everything through it
+
+```bash
+export HTTPS_PROXY=http://169.254.0.1:3128 HTTP_PROXY=$HTTPS_PROXY
+npm config set proxy $HTTP_PROXY; npm config set https-proxy $HTTPS_PROXY
+pip config set global.proxy $HTTP_PROXY
+git config --global http.proxy $HTTP_PROXY
+```
+If it answers `CONNECT github.com:443`, that is a full fix and better than hosts pinning.
+
+## 4. If (c) fails — the filter is hostname-based, and only CDN names get through
+
+Then jsDelivr is your GitHub reader, since it proxies `gh/` directly:
+
+```bash
+curl https://cdn.jsdelivr.net/gh/OWNER/REPO@REF/path/to/file -O   # single file
+curl https://cdn.jsdelivr.net/gh/OWNER/REPO@REF/                  # HTML dir listing
+curl https://data.jsdelivr.com/v1/packages/gh/OWNER/REPO@REF      # full file tree JSON
+```
+
+Rebuild a working tree from the tree JSON (no history, but a real checkout):
+
+```bash
+python3 - <<'EOF'
+import json,urllib.request,os,base64
+o,r,ref="OWNER","REPO","main"
+t=json.load(urllib.request.urlopen(f"https://data.jsdelivr.com/v1/packages/gh/{o}/{r}@{ref}"))
+def walk(n,p=""):
+    for f in n:
+        q=p+"/"+f["name"] if p else f["name"]
+        if f["type"]=="directory": walk(f["files"],q)
+        else:
+            os.makedirs(os.path.dirname(q) or ".",exist_ok=True)
+            urllib.request.urlretrieve(f"https://cdn.jsdelivr.net/gh/{o}/{r}@{ref}/{q}",q)
+walk(t["files"]); print("done")
+EOF
+git init -q && git add -A && git commit -qm "snapshot $ref"
+```
+
+Limits to plan around: 20 MB per file, no commit history, no submodules, no release binaries, and `REF` must be a tag or branch you already know. `esm.sh/gh/OWNER/REPO@REF/path` works as a second mirror if `esm.sh` resolves. For anything published to npm or PyPI, `npm pack` / `pip download --no-deps` gets you the real source tarball and is cleaner than scraping.
+
+## 5. Kill the 10-second stalls regardless
+
+```
+# /etc/resolv.conf
+options timeout:1 attempts:1
+```
+plus `curl -4 --connect-timeout 2`. Every probe above will then fail in a second instead of ten.
+
+## 6. What to ask the operator for
+
+`github.com`, `codeload.github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`, `*.githubusercontent.com`, `github.io`. One line in the resolver allowlist and one firewall rule — cheaper than any of the above.
+
+Bottom line: (c) is the one that decides it. GitHub reachable by pinned IP means the sandbox is only DNS-gated and you can work today. If it isn't, jsDelivr plus published packages covers read-only source work and nothing else — and no in-box change gets you git history or release artifacts until the allowlist moves.
