@@ -1,3 +1,4 @@
+run this
 # a) how wide is the allowlist? (data.jsdelivr.com and esm.sh are the prizes)
 for h in data.jsdelivr.com fastly.jsdelivr.net unpkg.com esm.sh raw.githubusercontent.com \
          objects.githubusercontent.com files.pythonhosted.org raw.githack.com \
